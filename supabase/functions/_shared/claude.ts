@@ -9,8 +9,21 @@ function env(name: string): string | undefined {
 }
 
 const KEY = Deno.env.get('ANTHROPIC_API_KEY')
-const SMART = env('ANTHROPIC_MODEL_SMART') ?? env('ANTHROPIC_MODEL') ?? 'claude-sonnet-4-5'
-const FAST = env('ANTHROPIC_MODEL_FAST') ?? 'claude-haiku-4-5'
+// Modèles par défaut (à jour) et repli si un modèle configuré a été retiré par Anthropic.
+const DEFAULT_SMART = 'claude-sonnet-5-5'
+const DEFAULT_FAST = 'claude-haiku-5-5'
+/** Anciens identifiants retirés → remplaçant, pour qu'une variable d'environnement périmée ne casse pas l'app. */
+const RETIRED: Record<string, string> = {
+  'claude-sonnet-4-5': DEFAULT_SMART,
+  'claude-sonnet-4-0': DEFAULT_SMART,
+  'claude-3-7-sonnet-latest': DEFAULT_SMART,
+  'claude-3-5-sonnet-latest': DEFAULT_SMART,
+  'claude-haiku-4-5': DEFAULT_FAST,
+  'claude-3-5-haiku-latest': DEFAULT_FAST,
+}
+const current = (m: string) => RETIRED[m] ?? m
+const SMART = current(env('ANTHROPIC_MODEL_SMART') ?? env('ANTHROPIC_MODEL') ?? DEFAULT_SMART)
+const FAST = current(env('ANTHROPIC_MODEL_FAST') ?? DEFAULT_FAST)
 
 export type Tier = 'smart' | 'fast'
 
@@ -39,7 +52,7 @@ export async function callClaude(opts: {
 }): Promise<ClaudeResult> {
   const key = opts.apiKey ?? KEY
   if (!key) return { ok: false, status: 500, detail: 'Clé API non configurée côté serveur' }
-  const model = modelFor(opts.tier ?? 'smart')
+  const tier = opts.tier ?? 'smart'
   const content: unknown[] = []
   for (const img of opts.images ?? []) {
     if (img.mediaType === 'application/pdf') {
@@ -49,9 +62,8 @@ export async function callClaude(opts: {
     }
   }
   content.push({ type: 'text', text: opts.prompt })
-  let resp: Response
-  try {
-    resp = await fetch('https://api.anthropic.com/v1/messages', {
+  const send = (model: string) =>
+    fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -65,6 +77,16 @@ export async function callClaude(opts: {
         messages: [{ role: 'user', content }],
       }),
     })
+  let resp: Response
+  try {
+    resp = await send(modelFor(tier))
+    // Modèle retiré ou inconnu : on réessaie une fois avec le modèle par défaut du moment.
+    if (resp.status === 404 || resp.status === 400) {
+      const body = await resp.clone().text()
+      const fallback = tier === 'fast' ? DEFAULT_FAST : DEFAULT_SMART
+      if (/model/i.test(body) && /not.?found|not_found|does not exist|deprecated|retired/i.test(body) && modelFor(tier) !== fallback)
+        resp = await send(fallback)
+    }
   } catch (e) {
     return { ok: false, status: 502, detail: `Appel Anthropic impossible : ${String(e)}` }
   }
@@ -75,7 +97,13 @@ export async function callClaude(opts: {
     return { ok: false, status: 502, detail: `Anthropic ${resp.status} : ${await resp.text()}` }
   }
   const data = await resp.json()
-  const text: string = data?.content?.[0]?.text ?? ''
+  // Les modèles récents peuvent renvoyer d'abord un bloc de réflexion : on ne garde que les blocs texte.
+  const blocks: any[] = Array.isArray(data?.content) ? data.content : []
+  const text: string = blocks
+    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('')
+  if (!text) return { ok: false, status: 502, detail: `Réponse vide (${data?.stop_reason ?? '?'}, ${blocks.map((b) => b?.type).join('+') || 'aucun bloc'})` }
   return { ok: true, text }
 }
 
